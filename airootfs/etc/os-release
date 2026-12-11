@@ -1,0 +1,8 @@
+NAME="Hyperion HyprArch"
+ID=hyperion
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="38;2;255;158;61"
+HOME_URL="https://github.com/HWKTUH/Hyperion"
+SUPPORT_URL="https://github.com/HWKTUH/Hyperion/support"
+BUG_REPORT_URL="https://github.com/HWKTUH/Hyperion/report"

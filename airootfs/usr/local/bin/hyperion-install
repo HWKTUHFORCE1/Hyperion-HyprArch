@@ -1,0 +1,1236 @@
+#!/usr/bin/env bash
+# hyperion-install — Hyperion HyprArch installer (single file)
+# UEFI + BIOS, GPT, ext4, GRUB, automatic keyring/repo setup, GPU/CPU/VM driver detection.
+#
+# Usage (on the live ISO, as root):
+#     ./hyperion-install            # interactive disk choice
+#     ./hyperion-install /dev/vda   # preselect disk (still asks you to confirm)
+
+set -uo pipefail
+
+MNT=/mnt
+
+# ====================================================================
+#  Output helpers
+# ====================================================================
+info() { printf '\033[1;34m[hyperion]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[hyperion] WARN:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[hyperion] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+run()  { "$@" || die "command failed: $*"; }
+chr()  { arch-chroot "$MNT" "$@"; }
+
+ask() { # ask <prompt> <default>
+    local ans
+    read -r -p "$1 [$2]: " ans
+    echo "${ans:-$2}"
+}
+
+# ====================================================================
+#  REPOSITORIES, KEYRINGS, CHAOTIC-AUR, YAY, ZEN  (spec section 5)
+# ====================================================================
+HR_CHAOTIC_KEY_ID="${HR_CHAOTIC_KEY_ID:-3056513887B78AEB}"
+# Optional: pin the full 40-hex fingerprint once you've verified it yourself.
+HR_CHAOTIC_FPR="${HR_CHAOTIC_FPR:-}"
+HR_KEYSERVERS=(hkp://keyserver.ubuntu.com:80 hkps://keyserver.ubuntu.com keys.openpgp.org)
+HR_CHAOTIC_BASES=(https://cdn-mirror.chaotic.cx/chaotic-aur https://geo-mirror.chaotic.cx/chaotic-aur)
+HR_ZEN_PKG="${HR_ZEN_PKG:-zen-browser-bin}"
+# Official Microsoft VS Code build (AUR: visual-studio-code-bin). NOT "code", which is Code - OSS.
+HR_VSCODE_PKG="${HR_VSCODE_PKG:-visual-studio-code-bin}"
+HR_BUILD_USER="hyperion-build"
+HR_CHAOTIC_KEY_SIGNED=0
+
+HR_TARGET=""
+HR_CHECK_NAMES=()
+HR_CHECK_RESULTS=()
+
+hr_info() { printf '\033[1;34m[repos]\033[0m %s\n' "$*"; }
+hr_warn() { printf '\033[1;33m[repos] WARN:\033[0m %s\n' "$*" >&2; }
+hr_err()  { printf '\033[1;31m[repos] ERROR:\033[0m %s\n' "$*" >&2; }
+
+hr_chroot() { arch-chroot "$HR_TARGET" "$@"; }
+
+hr_retry() { # hr_retry <attempts> <delay> cmd...
+    local attempts=$1 delay=$2 i
+    shift 2
+    for ((i = 1; i <= attempts; i++)); do
+        "$@" && return 0
+        hr_warn "attempt $i/$attempts failed: $*"
+        ((i < attempts)) && sleep "$delay"
+    done
+    return 1
+}
+
+hr_check() { # hr_check <description> cmd...
+    local name=$1
+    shift
+    HR_CHECK_NAMES+=("$name")
+    if "$@" >/dev/null 2>&1; then HR_CHECK_RESULTS+=("PASS"); else HR_CHECK_RESULTS+=("FAIL"); fi
+}
+
+hr_conf() { echo "$HR_TARGET/etc/pacman.conf"; }
+
+hr_ensure_mirrorlist() {
+    local ml="$HR_TARGET/etc/pacman.d/mirrorlist"
+    mkdir -p "$HR_TARGET/etc/pacman.d"
+    if [[ ! -s $ml ]]; then
+        if [[ -s /etc/pacman.d/mirrorlist ]]; then
+            hr_info "Copying live-ISO mirrorlist into the target."
+            install -m 644 /etc/pacman.d/mirrorlist "$ml"
+        else
+            hr_warn "No mirrorlist available; writing a minimal fallback."
+            printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' >"$ml"
+        fi
+    fi
+    grep -q '^Server' "$ml" || {
+        hr_warn "Mirrorlist has no active servers; appending fallback."
+        printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' >>"$ml"
+    }
+}
+
+hr_configure_pacman_conf() {
+    local conf repo n
+    conf=$(hr_conf)
+    [[ -f $conf ]] || { hr_err "$conf missing; was pacman installed by pacstrap?"; return 1; }
+
+    for repo in core extra; do
+        grep -q "^\[$repo\]" "$conf" || { hr_err "[$repo] missing from $conf"; return 1; }
+    done
+
+    if ! grep -q '^\[multilib\]' "$conf"; then
+        if grep -q '^#\[multilib\]' "$conf"; then
+            sed -i '/^#\[multilib\]/,/^#Include *= *\/etc\/pacman.d\/mirrorlist/ s/^#//' "$conf"
+        else
+            printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >>"$conf"
+        fi
+    fi
+
+    for repo in core extra multilib; do
+        n=$(grep -c "^\[$repo\]" "$conf")
+        ((n == 1)) || { hr_err "[$repo] appears $n times in $conf"; return 1; }
+    done
+
+    if grep -Eq '^SigLevel.*(Never|TrustAll)' "$conf"; then
+        hr_err "pacman.conf has a weakened SigLevel; refusing to continue."
+        return 1
+    fi
+    hr_info "core, extra and multilib enabled in $conf"
+}
+
+# [chaotic-aur] is added only after its mirrorlist exists, otherwise `pacman -Sy` fails.
+hr_enable_chaotic_in_conf() {
+    local conf n
+    conf=$(hr_conf)
+    [[ -s $HR_TARGET/etc/pacman.d/chaotic-mirrorlist ]] || {
+        hr_err "chaotic-mirrorlist missing; not adding [chaotic-aur]."
+        return 1
+    }
+    if ! grep -q '^\[chaotic-aur\]' "$conf"; then
+        printf '\n[chaotic-aur]\nInclude = /etc/pacman.d/chaotic-mirrorlist\n' >>"$conf"
+    fi
+    n=$(grep -c '^\[chaotic-aur\]' "$conf")
+    ((n == 1)) || { hr_err "[chaotic-aur] appears $n times"; return 1; }
+}
+
+hr_init_arch_keys() {
+    hr_info "Initialising pacman keyring in the target."
+    hr_chroot pacman-key --init || return 1
+    hr_info "Populating official Arch Linux keys."
+    hr_chroot pacman-key --populate archlinux || return 1
+    hr_chroot pacman-key --list-keys >/dev/null || return 1
+    hr_info "Synchronising official databases."
+    hr_retry 3 5 hr_chroot pacman -Sy --noconfirm
+}
+
+hr_fetch_chaotic_key() {
+    local ks
+    for ks in "${HR_KEYSERVERS[@]}"; do
+        hr_info "Fetching Chaotic-AUR primary key $HR_CHAOTIC_KEY_ID from $ks"
+        if hr_retry 2 3 hr_chroot pacman-key --keyserver "$ks" --recv-keys "$HR_CHAOTIC_KEY_ID"; then
+            return 0
+        fi
+    done
+    # Many networks block the keyserver protocol; plain HTTPS usually still works.
+    # The fingerprint is checked by the caller before the key is trusted.
+    hr_warn "Keyservers failed; downloading the key over HTTPS instead."
+    hr_chroot bash -c "set -o pipefail; curl -fsSL --retry 3 --max-time 60 \
+        'https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x$HR_CHAOTIC_KEY_ID' \
+        -o /var/tmp/chaotic.asc && pacman-key --add /var/tmp/chaotic.asc" && return 0
+    hr_err "Could not retrieve the Chaotic-AUR primary key. Check DNS, HTTPS, and the clock."
+    return 1
+}
+
+hr_chaotic_fingerprint() {
+    hr_chroot gpg --homedir /etc/pacman.d/gnupg --batch --with-colons \
+        --fingerprint "$HR_CHAOTIC_KEY_ID" 2>/dev/null |
+        awk -F: '$1=="fpr"{print $10; exit}'
+}
+
+hr_trust_chaotic_key() {
+    hr_fetch_chaotic_key || return 1
+
+    local fpr
+    fpr=$(hr_chaotic_fingerprint)
+    [[ -n $fpr ]] || { hr_err "The imported Chaotic-AUR key has no readable fingerprint."; return 1; }
+
+    # The published key ID is the final 16 hex characters of its primary fingerprint.
+    [[ ${fpr^^} == *"${HR_CHAOTIC_KEY_ID^^}" ]] || {
+        hr_err "Fingerprint mismatch: received $fpr, expected key ID $HR_CHAOTIC_KEY_ID.";
+        return 1;
+    }
+    if [[ -n $HR_CHAOTIC_FPR && ${fpr^^} != "${HR_CHAOTIC_FPR^^}" ]]; then
+        hr_err "Fingerprint mismatch: received $fpr, pinned fingerprint is $HR_CHAOTIC_FPR.";
+        return 1
+    fi
+
+    hr_info "Verified Chaotic-AUR primary-key fingerprint: $fpr"
+    if ! hr_chroot pacman-key --lsign-key "$fpr"; then
+        hr_err "pacman-key could not locally sign the Chaotic-AUR key."
+        return 1
+    fi
+    HR_CHAOTIC_KEY_SIGNED=1
+}
+
+hr_install_chaotic_packages() {
+    local base
+    for base in "${HR_CHAOTIC_BASES[@]}"; do
+        hr_info "Installing Chaotic-AUR keyring and mirrorlist from $base"
+        hr_retry 2 5 hr_chroot pacman -U --noconfirm \
+            "$base/chaotic-keyring.pkg.tar.zst" \
+            "$base/chaotic-mirrorlist.pkg.tar.zst" && break
+    done
+    hr_chroot pacman -Q chaotic-keyring chaotic-mirrorlist >/dev/null 2>&1 || {
+        hr_err "chaotic-keyring/chaotic-mirrorlist did not install."
+        return 1
+    }
+}
+
+# A half-configured [chaotic-aur] makes EVERY later pacman call fail, so remove it on error.
+hr_disable_chaotic() {
+    sed -i '/^\[chaotic-aur\]/,+1d' "$(hr_conf)"
+    hr_chroot pacman -Sy --noconfirm >/dev/null 2>&1 || true
+}
+
+hr_setup_chaotic() {
+    hr_trust_chaotic_key || return 1
+    hr_install_chaotic_packages || return 1
+    hr_enable_chaotic_in_conf || return 1
+    hr_info "Synchronising and upgrading with Chaotic-AUR enabled."
+    if ! hr_retry 3 5 hr_chroot pacman -Syyu --noconfirm ||
+       ! hr_chroot pacman -Sl chaotic-aur >/dev/null 2>&1; then
+        hr_err "pacman cannot use the chaotic-aur repository; removing it again."
+        hr_disable_chaotic
+        return 1
+    fi
+}
+
+# yay is installed as a signed binary from Chaotic-AUR. It is then run as an
+# unprivileged temporary user for AUR packages; yay must never run as root.
+hr_install_yay() {
+    hr_info "Installing yay directly from Chaotic-AUR with pacman."
+    hr_chroot pacman -S --needed --noconfirm chaotic-aur/yay
+}
+
+hr_prepare_build_user() {
+    local sf="$HR_TARGET/etc/sudoers.d/99-hyperion-build"
+    hr_chroot pacman -S --needed --noconfirm base-devel git go sudo || return 1
+    hr_chroot id "$HR_BUILD_USER" >/dev/null 2>&1 ||
+        hr_chroot useradd -m -s /bin/bash "$HR_BUILD_USER" || return 1
+    mkdir -p "$HR_TARGET/etc/sudoers.d"
+    printf '%s ALL=(root) NOPASSWD: /usr/bin/pacman\n' "$HR_BUILD_USER" >"$sf"
+    chmod 440 "$sf"
+    hr_chroot visudo -cf /etc/sudoers.d/99-hyperion-build >/dev/null || {
+        rm -f "$sf"; hr_err "Temporary yay sudo rule failed validation."; return 1;
+    }
+}
+
+hr_install_vscode() {
+    hr_prepare_build_user || return 1
+    hr_info "Installing Visual Studio Code from the AUR using yay (as $HR_BUILD_USER)."
+    hr_chroot runuser -l "$HR_BUILD_USER" -c \
+        "yay --noconfirm --needed -S '$HR_VSCODE_PKG'"
+}
+
+hr_install_zen() {
+    hr_info "Installing Zen Browser from Chaotic-AUR using pacman."
+    hr_chroot pacman -S --needed --noconfirm "chaotic-aur/$HR_ZEN_PKG"
+}
+
+hr_install_extras_in_order() {
+    # Exact requested order: Chaotic-AUR -> yay -> VS Code via yay -> Zen via pacman.
+    # Keep attempting independent steps so one failed app does not suppress the next one.
+    local rc=0
+    if hr_install_yay; then
+        hr_install_vscode || { hr_err "yay could not install visual-studio-code-bin."; rc=1; }
+    else
+        hr_err "Could not install yay from chaotic-aur; VS Code via yay is being skipped."
+        rc=1
+    fi
+    hr_install_zen || { hr_err "pacman could not install zen-browser-bin from chaotic-aur."; rc=1; }
+    hr_cleanup_build_user
+    rm -f "$HR_TARGET/etc/sudoers.d/99-hyperion-build"
+    return "$rc"
+}
+
+hr_cleanup_build_user() {
+    hr_chroot id "$HR_BUILD_USER" >/dev/null 2>&1 && hr_chroot userdel -r "$HR_BUILD_USER" 2>/dev/null || true
+}
+
+hr_verify() {
+    local repos
+    repos=$(hr_chroot pacman-conf --repo-list 2>/dev/null)
+
+    hr_check "core repository enabled"        grep -qx core <<<"$repos"
+    hr_check "extra repository enabled"       grep -qx extra <<<"$repos"
+    hr_check "multilib repository enabled"    grep -qx multilib <<<"$repos"
+    hr_check "chaotic-aur repository enabled" grep -qx chaotic-aur <<<"$repos"
+    hr_check "no duplicate repo sections" bash -c \
+        "! grep '^\[' '$(hr_conf)' | sort | uniq -d | grep -q ."
+    hr_check "Arch keyring initialised" hr_chroot pacman-key --list-keys
+    hr_check "Arch keyring package installed" hr_chroot pacman -Q archlinux-keyring
+    hr_check "Chaotic-AUR key locally signed (trusted)" test "$HR_CHAOTIC_KEY_SIGNED" = 1
+    hr_check "chaotic-keyring installed"    hr_chroot pacman -Q chaotic-keyring
+    hr_check "chaotic-mirrorlist installed" hr_chroot pacman -Q chaotic-mirrorlist
+    hr_check "pacman can sync databases"    hr_chroot pacman -Sy --noconfirm
+    hr_check "system fully upgraded (pacman -Syu)" bash -c \
+        "[[ -z \$(arch-chroot '$HR_TARGET' pacman -Qu 2>/dev/null) ]]"
+    hr_check "signature verification enforced" bash -c \
+        "! arch-chroot '$HR_TARGET' pacman-conf SigLevel | grep -Eq 'Never|TrustAll' && ! arch-chroot '$HR_TARGET' pacman-conf --repo chaotic-aur SigLevel | grep -Eq 'Never|TrustAll'"
+    hr_check "yay installed"         hr_chroot pacman -Q yay
+    hr_check "Zen Browser installed" hr_chroot pacman -Q "$HR_ZEN_PKG"
+    hr_check "Visual Studio Code installed" hr_chroot pacman -Q "$HR_VSCODE_PKG"
+
+    local i fails=0
+    printf '\n=== Repository / keyring summary ===\n'
+    for i in "${!HR_CHECK_NAMES[@]}"; do
+        if [[ ${HR_CHECK_RESULTS[i]} == PASS ]]; then
+            printf '  \033[1;32m[ OK ]\033[0m %s\n' "${HR_CHECK_NAMES[i]}"
+        else
+            printf '  \033[1;31m[FAIL]\033[0m %s\n' "${HR_CHECK_NAMES[i]}"
+            ((fails++))
+        fi
+    done
+    printf '====================================\n'
+    ((fails == 0))
+}
+
+hyperion_configure_repos() {
+    HR_TARGET=${1:?usage: hyperion_configure_repos <mountpoint>}
+    HR_CHECK_NAMES=()
+    HR_CHECK_RESULTS=()
+
+    hr_ensure_mirrorlist     || return 1
+    hr_configure_pacman_conf || return 1
+    hr_init_arch_keys        || { hr_err "Arch keyring/sync failed."; return 1; }
+
+    local log="$HR_TARGET/var/log/hyperion-chaotic.log"
+    mkdir -p "${log%/*}"
+    # Redirect (not a pipe) so variables set by the function survive.
+    hr_setup_chaotic > >(tee "$log") 2>&1 || {
+        hr_err "Full Chaotic-AUR output: /var/log/hyperion-chaotic.log in the new system ($log now)."
+        hr_err "Chaotic-AUR setup failed. Skipping yay, VS Code, and Zen because their requested install sources are unavailable."
+        hr_cleanup_build_user
+        return 1
+    }
+
+    # Install in the requested order. Do not silently switch package sources.
+    if ! hr_install_extras_in_order; then
+        hr_cleanup_build_user
+        rm -f "$HR_TARGET/etc/sudoers.d/99-hyperion-build"
+        hr_err "One or more requested application installs failed. See the first error above."
+        hr_verify
+        return 1
+    fi
+
+    hr_verify
+}
+
+# ====================================================================
+#  PREFLIGHT
+# ====================================================================
+preflight() {
+    [[ $EUID -eq 0 ]] || die "Run as root."
+    [[ $(uname -m) == x86_64 ]] || die "This installer targets x86_64 (this machine is $(uname -m))."
+    local t i
+    for t in pacstrap arch-chroot genfstab sgdisk mkfs.ext4 mkfs.fat lsblk lspci partprobe \
+             wipefs findmnt blkid udevadm curl; do
+        command -v "$t" >/dev/null || die "Missing required tool: $t"
+    done
+
+    if [[ -d /sys/firmware/efi/efivars ]]; then BOOT_MODE=uefi; else BOOT_MODE=bios; fi
+    info "Boot mode: ${BOOT_MODE^^}"
+
+    # Many networks block ICMP, so test with HTTPS first and fall back to ping.
+    info "Checking network..."
+    if ! curl -fsS --max-time 8 -o /dev/null https://archlinux.org 2>/dev/null \
+       && ! ping -c1 -W3 archlinux.org >/dev/null 2>&1; then
+        die "No network. Connect first (iwctl for Wi-Fi), then re-run."
+    fi
+
+    # A wrong clock makes package signatures look "not yet valid" and breaks TLS, which is a
+    # classic cause of pacstrap failures, especially in VMs.
+    timedatectl set-ntp true 2>/dev/null || true
+    info "Waiting for the clock to sync..."
+    for i in {1..30}; do
+        [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]] && break
+        sleep 1
+    done
+    [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]] \
+        || warn "Clock not confirmed in sync (now: $(date)). If pacstrap says a key is 'not valid yet', fix the date first."
+}
+
+# ====================================================================
+#  HARDWARE DETECTION
+# ====================================================================
+detect_hardware() {
+    GPU_INTEL=0 GPU_AMD=0 GPU_NVIDIA=0 NVIDIA_MODERN=0
+    local line
+    while IFS= read -r line; do
+        case ${line,,} in
+            *nvidia*)
+                GPU_NVIDIA=1
+                # Open kernel modules need Turing (TU1xx) or newer.
+                if grep -Eq 'TU[0-9]{3}|GA[0-9]{2,3}|AD[0-9]{3}|GB[0-9]{3}|RTX|GTX 16' <<<"$line"; then
+                    NVIDIA_MODERN=1
+                fi ;;
+            *amd*|*"advanced micro"*|*"[amd/ati]"*) GPU_AMD=1 ;;
+            *intel*) GPU_INTEL=1 ;;
+        esac
+    done < <(lspci -nn | grep -Ei 'vga compatible|3d controller|display controller')
+
+    CPU_UCODE=""
+    case $(grep -m1 vendor_id /proc/cpuinfo 2>/dev/null) in
+        *GenuineIntel*) CPU_UCODE=intel-ucode ;;
+        *AuthenticAMD*) CPU_UCODE=amd-ucode ;;
+    esac
+
+    VIRT=$(systemd-detect-virt 2>/dev/null || true)
+    [[ $VIRT == none ]] && VIRT=""
+
+    info "Hardware: Intel GPU=$GPU_INTEL AMD GPU=$GPU_AMD NVIDIA=$GPU_NVIDIA (modern=$NVIDIA_MODERN)"
+    info "          CPU microcode=${CPU_UCODE:-none}  virtualisation=${VIRT:-none}"
+}
+
+# ====================================================================
+#  DISK SELECTION, PARTITIONING
+# ====================================================================
+part() { # part <disk> <n>
+    if [[ $1 =~ [0-9]$ ]]; then echo "${1}p$2"; else echo "${1}$2"; fi
+}
+
+choose_disk() {
+    local live_src live_disk="" d i=0 choice
+    live_src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+    [[ -n $live_src ]] && live_disk=$(lsblk -no PKNAME "$live_src" 2>/dev/null | head -n1)
+
+    local -a cands=()
+    while read -r d; do
+        [[ -n $live_disk && $d == "/dev/$live_disk" ]] && continue
+        cands+=("$d")
+    done < <(lsblk -dpno NAME,TYPE | awk '$2=="disk" && $1 !~ /^\/dev\/(zram|ram|loop|nbd)/ {print $1}')
+    ((${#cands[@]})) || die "No installable disks found."
+
+    if [[ -n ${1:-} ]]; then
+        [[ -b $1 ]] || die "$1 is not a block device."
+        [[ -n $live_disk && $1 == "/dev/$live_disk" ]] && die "$1 is the disk the installer booted from."
+        DISK=$1
+    else
+        echo; info "Available disks:"
+        for d in "${cands[@]}"; do
+            ((i++))
+            printf '  %d) %s\n' "$i" "$(lsblk -dno NAME,SIZE,MODEL "$d" | sed "s|^|/dev/|")"
+        done
+        read -r -p "Select disk number: " choice
+        [[ $choice =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#cands[@]})) || die "Invalid selection."
+        DISK=${cands[choice-1]}
+    fi
+
+    echo
+    lsblk "$DISK"
+    warn "EVERYTHING on $DISK will be erased."
+    read -r -p "Type the device path ($DISK) to confirm: " choice
+    [[ $choice == "$DISK" ]] || die "Confirmation did not match. Nothing was changed."
+}
+
+# Asked FIRST: the timezone sets the live clock and picks the region for the mirrorlist.
+ask_timezone() {
+    echo
+    while :; do
+        TZ_NEW=$(ask "Timezone (Region/City)" "UTC")
+        [[ $TZ_NEW =~ ^[A-Za-z0-9_+/-]+$ && -f /usr/share/zoneinfo/$TZ_NEW ]] && break
+        warn "Unknown timezone: $TZ_NEW"
+    done
+    timedatectl set-timezone "$TZ_NEW" 2>/dev/null || true
+}
+
+ask_settings() {
+    echo
+    HOSTNAME_NEW=$(ask "Hostname" "hyperion")
+    [[ $HOSTNAME_NEW =~ ^[a-zA-Z0-9-]+$ ]] || die "Invalid hostname."
+
+    while :; do
+        USERNAME=$(ask "Username" "user")
+        [[ $USERNAME =~ ^[a-z_][a-z0-9_-]{0,30}$ ]] && break
+        warn "Invalid username (lowercase letters, digits, - and _)."
+    done
+
+    LOCALE=$(ask "Locale" "en_US.UTF-8")
+    [[ $LOCALE =~ ^[A-Za-z0-9_.@-]+$ ]] || die "Invalid locale."
+    KEYMAP=$(ask "Console keymap" "us")
+}
+
+ask_yn() { local a; read -r -p "$1 [y/N]: " a; [[ $a =~ ^[Yy]$ ]]; }
+
+# All optional extras are asked up front so the install itself runs without more questions
+# (except the interactive menus of the qylock/Sidonia installers themselves).
+ask_extras() {
+    echo
+    WANT_CAELESTIA=0 WANT_QYLOCK=0 WANT_SIDONIA=0
+    ask_yn "Install Caelestia CLI from the AUR and set up the Caelestia shell + dotfiles?" && WANT_CAELESTIA=1
+    ask_yn "Install qylock (SDDM login themes, github.com/Darkkal44/qylock)?" && WANT_QYLOCK=1
+    ask_yn "Install Sidonia (GRUB themes, github.com/Aleph1-9012/Sidonia)?" && WANT_SIDONIA=1
+}
+
+disk_parts() { lsblk -lnpo NAME "$1" | tail -n +2; }
+
+# Everything still holding the disk, so failures say WHY instead of "in use".
+disk_busy_report() {
+    warn "Something is still using $DISK. Current state:"
+    lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS "$DISK" >&2
+    local p
+    for p in $(disk_parts "$DISK"); do
+        findmnt -rn -S "$p" >&2 || true
+        ls "/sys/class/block/$(basename "$p")/holders" 2>/dev/null | sed "s|^|holder of $p: |" >&2
+    done
+    swapon --show 2>/dev/null >&2 || true
+    command -v fuser >/dev/null && fuser -vm "$DISK" >&2 2>&1 || true
+}
+
+disk_is_busy() {
+    local p
+    for p in $(disk_parts "$1"); do
+        [[ -n $(findmnt -rno TARGET -S "$p") ]] && return 0
+        compgen -G "/sys/class/block/$(basename "$p")/holders/*" >/dev/null && return 0
+        swapon --noheadings --show=NAME 2>/dev/null | grep -qx "$p" && return 0
+    done
+    return 1
+}
+
+# Release mounts (deepest first, so /mnt/boot goes before /mnt), swap, LVM/dm and md
+# devices that sit on the target disk. Retries a few times for stubborn holders.
+release_disk() {
+    local disk=$1 p t h name try
+    umount -R "$MNT" 2>/dev/null || true
+    for try in 1 2 3; do
+        for p in $(disk_parts "$disk"); do
+            swapoff "$p" 2>/dev/null || true
+            while read -r t; do
+                [[ -n $t ]] || continue
+                umount -R "$t" 2>/dev/null || umount -l "$t" 2>/dev/null || true
+            done < <(findmnt -rno TARGET -S "$p" | awk '{print length, $0}' | sort -rn | cut -d' ' -f2-)
+            for h in /sys/class/block/"$(basename "$p")"/holders/*; do
+                [[ -e $h ]] || continue
+                h=$(basename "$h")
+                if [[ -r /sys/class/block/$h/dm/name ]]; then
+                    name=$(cat "/sys/class/block/$h/dm/name")
+                    dmsetup remove --force "$name" 2>/dev/null || true
+                elif [[ $h == md* ]]; then
+                    mdadm --stop "/dev/$h" 2>/dev/null || true
+                fi
+            done
+        done
+        udevadm settle
+        disk_is_busy "$disk" || return 0
+        sleep 1
+    done
+    disk_busy_report
+    return 1
+}
+
+# Mount with retries and a real diagnosis instead of a bare "command failed".
+mount_checked() { # mount_checked <device> <mountpoint>
+    local dev=$1 mp=$2 try err
+    for try in 1 2 3 4 5; do
+        udevadm settle
+        if [[ ! -b $dev ]]; then
+            warn "$dev does not exist yet (attempt $try/5); re-reading partition table."
+            partprobe "$DISK" 2>/dev/null || true
+            sleep 2
+            continue
+        fi
+        if err=$(mount "$dev" "$mp" 2>&1); then
+            return 0
+        fi
+        warn "mount attempt $try/5 failed: $err"
+        sleep 2
+    done
+    warn "Could not mount $dev on $mp. Diagnostics:"
+    {
+        echo "--- lsblk"; lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS "$DISK"
+        echo "--- blkid $dev"; blkid "$dev" || echo "(no filesystem signature found)"
+        echo "--- what is on $mp"; findmnt "$mp" || echo "(nothing mounted)"
+        echo "--- kernel log"; dmesg 2>/dev/null | tail -n 15
+    } >&2
+    die "mount $dev $mp failed."
+}
+
+partition_disk() {
+    info "Partitioning $DISK (GPT, $BOOT_MODE)..."
+    release_disk "$DISK" || die "Could not release $DISK (see the report above). Unmount/stop whatever is listed, then re-run."
+    wipefs -af "$DISK" >/dev/null
+    run sgdisk --zap-all "$DISK"
+
+    if [[ $BOOT_MODE == uefi ]]; then
+        run sgdisk -n1:0:+1G -t1:ef00 -c1:ESP  "$DISK"
+        run sgdisk -n2:0:0   -t2:8300 -c2:root "$DISK"
+        ESP_PART=$(part "$DISK" 1)
+        ROOT_PART=$(part "$DISK" 2)
+    else
+        # GPT on BIOS needs a tiny bios_boot partition for GRUB's core image.
+        run sgdisk -n1:0:+1M -t1:ef02 -c1:bios_boot "$DISK"
+        run sgdisk -n2:0:0   -t2:8300 -c2:root      "$DISK"
+        ROOT_PART=$(part "$DISK" 2)
+    fi
+    partprobe "$DISK" || warn "partprobe reported an error; continuing."
+    udevadm settle
+    sleep 1
+    # A desktop/automounter or md auto-assembly can grab the fresh partitions.
+    release_disk "$DISK" || die "$DISK was grabbed again after partitioning (see report above)."
+
+    info "Formatting..."
+    if [[ $BOOT_MODE == uefi ]]; then
+        mkfs.fat -F32 -n ESP "$ESP_PART" || { disk_busy_report; die "mkfs.fat failed on $ESP_PART"; }
+    fi
+    mkfs.ext4 -F -L hyperion-root "$ROOT_PART" || { disk_busy_report; die "mkfs.ext4 failed on $ROOT_PART"; }
+
+    info "Mounting..."
+    mkdir -p "$MNT"
+    mount_checked "$ROOT_PART" "$MNT"
+    if [[ $BOOT_MODE == uefi ]]; then
+        run mkdir -p "$MNT/boot"
+        mount_checked "$ESP_PART" "$MNT/boot"
+    fi
+}
+
+# ====================================================================
+#  BASE SYSTEM
+# ====================================================================
+HR_LIVE_CONF=/tmp/hyperion-pacman.conf
+PACSTRAP_LOG=/tmp/hyperion-pacstrap.log
+PACSTRAP_DELAY=${PACSTRAP_DELAY:-5}
+
+# Gets the LIVE system ready so pacstrap does not fail on a fresh boot.
+prepare_live_pacman() {
+    local ml=/etc/pacman.d/mirrorlist state i
+
+    # 1. A mirrorlist with no active "Server" line makes pacstrap fail instantly.
+    if ! grep -q '^Server' "$ml" 2>/dev/null; then
+        warn "Live mirrorlist has no active servers; adding a fallback mirror."
+        printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' >>"$ml"
+    fi
+
+    # 2. The live ISO builds its package keyring in the background (pacman-init.service).
+    #    Running pacstrap before that finishes gives "invalid or corrupted package (PGP signature)".
+    for ((i = 0; i < 90; i++)); do
+        state=$(systemctl is-active pacman-init.service 2>/dev/null || true)
+        [[ $state == activating ]] || break
+        ((i == 0)) && info "Waiting for the live keyring to finish initialising..."
+        sleep 1
+    done
+    if ! pacman-key --list-keys 2>/dev/null | grep -qi 'archlinux.org'; then
+        warn "Live keyring is empty; initialising it now."
+        pacman-key --init && pacman-key --populate archlinux || warn "Could not initialise the live keyring."
+    fi
+
+    # 3. pacstrap gets its own clean core+extra config, so a customised ISO pacman.conf
+    #    (extra repos, missing Include files, ...) cannot break it.
+    cat >"$HR_LIVE_CONF" <<'EOF'
+[options]
+HoldPkg      = pacman glibc
+Architecture = auto
+CheckSpace
+SigLevel          = Required DatabaseOptional
+LocalFileSigLevel = Optional
+ParallelDownloads = 5
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[extra]
+Include = /etc/pacman.d/mirrorlist
+EOF
+
+    # 4. Refresh the keyring package so new Arch signing keys are trusted. Output is shown.
+    info "Refreshing the live archlinux-keyring..."
+    pacman --config "$HR_LIVE_CONF" -Sy --noconfirm archlinux-keyring \
+        || warn "Could not refresh archlinux-keyring on the live ISO (continuing)."
+}
+
+# Custom regional mirrorlist. The country comes from the chosen timezone (zone1970.tab maps a
+# zone to its country code). pacstrap copies this list into the new system.
+setup_live_mirrors() {
+    local ml=/etc/pacman.d/mirrorlist tmp cc ok=0
+    local -a args
+    cc=$(awk -F'\t' -v z="$TZ_NEW" '$1 !~ /^#/ && $3 == z {split($1, a, ","); print a[1]; exit}' \
+         /usr/share/zoneinfo/zone1970.tab 2>/dev/null)
+    info "Building a custom mirrorlist (region: ${cc:-worldwide})..."
+
+    if command -v reflector >/dev/null; then
+        tmp=$(mktemp)
+        args=(--latest 15 --protocol https --sort rate --connection-timeout 5 --download-timeout 5 --save "$tmp")
+        if [[ -n $cc ]] && timeout 120 reflector --country "$cc" "${args[@]}" >/dev/null 2>&1 \
+           && grep -q '^Server' "$tmp"; then
+            ok=1
+        elif timeout 120 reflector "${args[@]}" >/dev/null 2>&1 && grep -q '^Server' "$tmp"; then
+            warn "No usable mirrors for ${cc:-your region}; using the fastest worldwide mirrors."
+            ok=1
+        fi
+        ((ok)) && install -m 644 "$tmp" "$ml"
+        rm -f "$tmp"
+    else
+        warn "reflector is not on this ISO; keeping the existing mirrorlist."
+    fi
+
+    # Always keep the geo-routed Arch mirror as a last-resort backup.
+    grep -q 'geo.mirror.pkgbuild.com' "$ml" 2>/dev/null \
+        || printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' >>"$ml"
+}
+
+# Full upgrade of the LIVE system, as requested, with two safeguards:
+#  * the kernel is held back: replacing the running kernel's module files would break modprobe
+#    (ext4/vfat) for the steps that follow;
+#  * it is skipped when the live RAM overlay is too small to hold the upgrade. The ISO's
+#    default overlay is only 256 MB; add cow_spacesize=1G to the boot entries to allow more.
+live_syu() {
+    local ignore="linux,linux-lts,linux-zen,linux-hardened" sizes need_mb avail_mb
+    sizes=$(pacman --config "$HR_LIVE_CONF" -Sup --ignore "$ignore" --print-format '%s' 2>/dev/null || true)
+    if [[ -z $sizes ]]; then
+        info "The live system is already up to date."
+        return 0
+    fi
+    need_mb=$(awk '{s += $1} END {printf "%d", s / 1048576 * 3 + 100}' <<<"$sizes")
+    avail_mb=$(df --output=avail -BM / 2>/dev/null | tail -n1 | tr -dc '0-9')
+    if [[ -z $avail_mb ]] || ((avail_mb < need_mb)); then
+        warn "Live upgrade needs about ${need_mb} MB but only ${avail_mb:-?} MB is free; skipping it."
+        warn "(The new system is fully upgraded later; boot with cow_spacesize=1G to allow a live upgrade.)"
+        return 0
+    fi
+    modprobe -a ext4 vfat 2>/dev/null || true   # load now, before any module files can change
+    info "Running pacman -Syu on the live system (kernel held back)..."
+    pacman --config "$HR_LIVE_CONF" -Syu --noconfirm --ignore "$ignore" \
+        || warn "Live pacman -Syu failed; continuing."
+}
+
+# pacstrap with retries, a saved log, and a plain-language reason when it fails.
+run_pacstrap() {
+    local try
+    for try in 1 2 3; do
+        info "pacstrap attempt $try/3 (log: $PACSTRAP_LOG)"
+        if pacstrap -C "$HR_LIVE_CONF" -K "$MNT" "$@" 2>&1 | tee "$PACSTRAP_LOG"; then
+            return 0
+        fi
+        warn "pacstrap failed (attempt $try/3)."
+        ((try < 3)) && sleep "$PACSTRAP_DELAY"
+    done
+
+    warn "pacstrap failed 3 times. Last lines of the log:"
+    tail -n 15 "$PACSTRAP_LOG" >&2
+    if   grep -qiE 'invalid or corrupted package|unknown trust|not valid yet|key .* (is )?(unknown|disabled)|signature' "$PACSTRAP_LOG"; then
+        warn "Cause: keyring or clock problem. Check 'date', then: pacman-key --init && pacman-key --populate archlinux"
+    elif grep -qiE 'could not resolve|failed to connect|connection timed out|failed retrieving|returned error|SSL' "$PACSTRAP_LOG"; then
+        warn "Cause: network or mirror problem. Check connectivity and /etc/pacman.d/mirrorlist."
+    elif grep -qiE 'no servers configured|could not open file' "$PACSTRAP_LOG"; then
+        warn "Cause: mirrorlist or pacman.conf problem on the live ISO."
+    elif grep -qiE 'target not found' "$PACSTRAP_LOG"; then
+        warn "Cause: a package name does not exist in core/extra (see 'target not found' above)."
+    elif grep -qiE 'no space|not enough free space|could not write' "$PACSTRAP_LOG"; then
+        warn "Cause: out of space on the target disk (or RAM on the live system)."
+    fi
+    die "pacstrap failed. Full log: $PACSTRAP_LOG"
+}
+
+install_base() {
+    local -a pkgs=(base linux linux-firmware base-devel sudo nano git
+                   networkmanager wpa_supplicant grub e2fsprogs dosfstools pciutils)
+    [[ $BOOT_MODE == uefi ]] && pkgs+=(efibootmgr)
+    [[ -n $CPU_UCODE ]] && pkgs+=("$CPU_UCODE")
+
+    info "Installing base system (this takes a while)..."
+    run_pacstrap "${pkgs[@]}"
+    # Make sure the new system uses the custom mirrorlist built at the start.
+    install -m 644 /etc/pacman.d/mirrorlist "$MNT/etc/pacman.d/mirrorlist" \
+        || warn "Could not copy the mirrorlist into the new system."
+    genfstab -U "$MNT" >"$MNT/etc/fstab" || die "genfstab failed"
+    [[ -s $MNT/etc/fstab ]] || die "genfstab produced an empty fstab."
+}
+
+# ====================================================================
+#  DRIVERS  (after repos: lib32-* needs multilib)
+# ====================================================================
+install_drivers() {
+    local -a pkgs=(mesa lib32-mesa)
+    NVIDIA_PARAM=0
+
+    ((GPU_INTEL))  && pkgs+=(vulkan-intel lib32-vulkan-intel intel-media-driver)
+    ((GPU_AMD))    && pkgs+=(vulkan-radeon lib32-vulkan-radeon)
+    if ((GPU_NVIDIA)); then
+        if ((NVIDIA_MODERN)); then
+            pkgs+=(nvidia-open nvidia-utils lib32-nvidia-utils nvidia-settings)
+            NVIDIA_PARAM=1
+        else
+            warn "NVIDIA GPU looks older than Turing; using the open-source nouveau driver (mesa)."
+        fi
+    fi
+
+    local -a vm_services=()
+    case $VIRT in
+        kvm|qemu) pkgs+=(qemu-guest-agent spice-vdagent); vm_services+=(qemu-guest-agent) ;;
+        vmware)   pkgs+=(open-vm-tools);                  vm_services+=(vmtoolsd vmware-vmblock-fuse) ;;
+        oracle)   pkgs+=(virtualbox-guest-utils);         vm_services+=(vboxservice) ;;
+    esac
+
+    info "Installing graphics/VM drivers: ${pkgs[*]}"
+    if ! chr pacman -S --needed --noconfirm "${pkgs[@]}"; then
+        warn "Driver install failed as a group; retrying one by one."
+        local p
+        for p in "${pkgs[@]}"; do
+            chr pacman -S --needed --noconfirm "$p" || warn "Could not install $p"
+        done
+    fi
+
+    local s
+    for s in "${vm_services[@]}"; do
+        chr systemctl enable "$s" 2>/dev/null || warn "Could not enable $s"
+    done
+}
+
+# ====================================================================
+#  SYSTEM CONFIG
+# ====================================================================
+# Default fastfetch config for every new user. The new system's /etc/skel comes from its own
+# packages, not from the live ISO, so we write the file there before `useradd -m` runs.
+install_fastfetch_skel() {
+    install_pkgs "fastfetch" fastfetch
+    local d="$MNT/etc/xdg/fastfetch"   # system-wide default; copied to skel and root below
+    mkdir -p "$d"
+    cat >"$d/config.jsonc" <<'HYPERION_FASTFETCH_EOF'
+//   _____ _____ _____ _____ _____ _____ _____ _____ _____ 
+//  |   __|  _  |   __|_   _|   __|   __|_   _|     |  |  |
+//  |   __|     |__   | | | |   __|   __| | | |   --|     |
+//  |__|  |__|__|_____| |_| |__|  |_____| |_| |_____|__|__|  OS
+//
+//  by Bina
+
+
+{
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+    "logo": {
+        "source": "arch_small", // search for logos: fastfetch --list-logos or --print-logos
+        "padding": {
+	        "top": 1
+	},
+    },
+    "display": {
+        "separator": "  "
+    },
+    "modules": [
+	"break",
+	"title",
+        {
+            "type": "os",
+            "key": "os    ",
+            "keyColor": "33",  // = color3
+        },
+        {
+            "type": "kernel",
+            "key": "kernel",
+            "keyColor": "33",
+        },
+        {
+            "type": "host",
+            "format": "{5} {1}",
+            "key": "host  ",
+            "keyColor": "33",
+        },
+        {
+            "type": "packages",
+            "format": "{} (pacman)",
+            "key": "pkgs  ",
+            "keyColor": "33",  
+        },
+        {
+            "type": "uptime",
+            "format": "{2}h {3}m",
+            "key": "uptime",
+            "keyColor": "33",
+        },
+        {
+            "type": "memory",
+            "key": "memory",
+            "keyColor": "33",
+        },
+        "break",
+    ]
+}
+HYPERION_FASTFETCH_EOF
+    chmod 644 "$d/config.jsonc"
+    # Per-user default (~/.config/fastfetch/config.jsonc): new users via skel, plus root.
+    local t
+    for t in "$MNT/etc/skel/.config/fastfetch" "$MNT/root/.config/fastfetch"; do
+        mkdir -p "$t" && install -m 644 "$d/config.jsonc" "$t/config.jsonc"
+    done
+}
+
+configure_system() {
+    info "Configuring timezone, locale, hostname..."
+    chr ln -sf "/usr/share/zoneinfo/$TZ_NEW" /etc/localtime
+    chr hwclock --systohc || warn "Could not set the hardware clock (normal in some VMs)."
+
+    sed -i "s/^#\(${LOCALE//./\\.} \)/\1/" "$MNT/etc/locale.gen"
+    grep -q "^${LOCALE} " "$MNT/etc/locale.gen" || echo "$LOCALE UTF-8" >>"$MNT/etc/locale.gen"
+    chr locale-gen
+    echo "LANG=$LOCALE"   >"$MNT/etc/locale.conf"
+    echo "KEYMAP=$KEYMAP" >"$MNT/etc/vconsole.conf"
+    echo "$HOSTNAME_NEW"  >"$MNT/etc/hostname"
+    cat >"$MNT/etc/hosts" <<EOF
+127.0.0.1  localhost
+::1        localhost
+127.0.1.1  $HOSTNAME_NEW.localdomain $HOSTNAME_NEW
+EOF
+
+    info "Enabling services..."
+    chr systemctl enable NetworkManager systemd-timesyncd fstrim.timer
+
+    info "Creating user $USERNAME..."
+    echo '%wheel ALL=(ALL:ALL) ALL' >"$MNT/etc/sudoers.d/10-wheel"
+    chmod 440 "$MNT/etc/sudoers.d/10-wheel"
+    install_fastfetch_skel
+    chr useradd -m -G wheel -s /bin/bash "$USERNAME" || die "useradd failed"
+
+    echo; info "Set the password for $USERNAME:"
+    until chr passwd "$USERNAME"; do warn "Try again."; done
+    info "Set the root password:"
+    until chr passwd root; do warn "Try again."; done
+}
+
+# ====================================================================
+#  DESKTOP: XDG user dirs, Hyprland runtime, optional extras
+# ====================================================================
+# Checks what is already installed, then installs only what is missing
+# (as one group first, then one by one if the group fails).
+install_pkgs() { # install_pkgs <label> <pkg...>
+    local label=$1 p
+    local -a have=() missing=()
+    shift
+    for p in "$@"; do
+        if chr pacman -Q "$p" >/dev/null 2>&1; then have+=("$p"); else missing+=("$p"); fi
+    done
+    ((${#have[@]})) && info "$label: already installed: ${have[*]}"
+    ((${#missing[@]})) || return 0
+    info "$label: installing ${missing[*]}"
+    if ! chr pacman -S --needed --noconfirm "${missing[@]}"; then
+        warn "$label failed as a group; retrying one by one."
+        for p in "${missing[@]}"; do
+            chr pacman -S --needed --noconfirm "$p" || warn "Could not install $p"
+        done
+    fi
+}
+
+setup_xdg_dirs() {
+    install_pkgs "xdg-user-dirs" xdg-user-dirs
+    if [[ -f $MNT/home/$USERNAME/.config/user-dirs.dirs ]]; then
+        info "XDG user folders for $USERNAME already set up."
+    else
+        info "Creating $USERNAME's standard folders (Documents, Downloads, ...)."
+        chr runuser -l "$USERNAME" -c "LANG='$LOCALE' xdg-user-dirs-update" \
+            || warn "xdg-user-dirs-update failed."
+    fi
+    chr systemctl --global enable xdg-user-dirs-update.service 2>/dev/null || true
+}
+
+# Environment Hyprland and the desktop portals expect.
+#  * XDG_RUNTIME_DIR (/run/user/<uid>) is created by systemd-logind via pam_systemd at login.
+#    Hyprland refuses to start without it, so we verify pam_systemd is active and add a
+#    fallback for login shells; we deliberately do NOT point it at a /tmp directory.
+#  * XDG_CURRENT_DESKTOP / XDG_SESSION_TYPE / XDG_SESSION_DESKTOP are written to
+#    /etc/environment.d so systemd user services (the portals) see them too.
+setup_session_env() {
+    if grep -rqs pam_systemd "$MNT/etc/pam.d"; then
+        info "pam_systemd is active: XDG_RUNTIME_DIR will be set at login."
+    else
+        warn "pam_systemd not found in /etc/pam.d; XDG_RUNTIME_DIR may not be set at login."
+    fi
+
+    mkdir -p "$MNT/etc/environment.d" "$MNT/etc/profile.d"
+    cat >"$MNT/etc/environment.d/50-hyperion-hyprland.conf" <<'EOF'
+XDG_CURRENT_DESKTOP=Hyprland
+XDG_SESSION_TYPE=wayland
+XDG_SESSION_DESKTOP=Hyprland
+EOF
+    cat >"$MNT/etc/profile.d/hyperion-xdg.sh" <<'EOF'
+# Hyperion: fallback in case pam_systemd did not export XDG_RUNTIME_DIR.
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+fi
+EOF
+    chmod 644 "$MNT/etc/environment.d/50-hyperion-hyprland.conf" "$MNT/etc/profile.d/hyperion-xdg.sh"
+}
+
+install_hyprland_runtime() {
+    local -a pkgs=(hyprland xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-portal-gtk
+                   hyprpolkitagent polkit qt5-wayland qt6-wayland xorg-xwayland
+                   pipewire pipewire-pulse pipewire-alsa wireplumber
+                   kitty noto-fonts ttf-jetbrains-mono-nerd)
+    ((NVIDIA_PARAM)) && pkgs+=(egl-wayland)
+    install_pkgs "Hyprland and its runtime" "${pkgs[@]}"
+    chr systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service \
+        2>/dev/null || true
+}
+
+# qylock is cloned directly from GitHub (not installed from Chaotic-AUR). Its sddm.sh is interactive
+# (Qt5/Qt6, then a theme) and does not enable SDDM itself, so we enable the service afterwards.
+install_qylock() {
+    # Not /tmp: arch-chroot mounts a fresh tmpfs on /tmp for every call, so files would vanish.
+    local dir=/var/tmp/qylock rc=0
+    install_pkgs "qylock dependencies" sddm qt6-declarative qt6-5compat qt6-svg \
+        qt6-multimedia qt6-multimedia-ffmpeg gst-plugins-base gst-plugins-good \
+        gst-plugins-bad gst-plugins-ugly fzf
+    chr rm -rf "$dir"
+    chr git clone --depth 1 https://github.com/Darkkal44/qylock.git "$dir" \
+        || { warn "Could not download qylock."; return 1; }
+    info "Running qylock's sddm.sh: choose Qt6, then pick a theme."
+    chr bash -c "cd '$dir' && chmod +x sddm.sh && ./sddm.sh" || { warn "qylock's sddm.sh reported a problem."; rc=1; }
+    chr rm -rf "$dir"
+    chr systemctl enable sddm || { warn "Could not enable sddm."; rc=1; }
+    return $rc
+}
+
+# Sidonia is cloned directly from GitHub (not installed from Chaotic-AUR). Runs after GRUB is installed; its install.sh is interactive.
+install_sidonia() {
+    local dir=/var/tmp/sidonia rc=0   # not /tmp (fresh tmpfs per arch-chroot call)
+    chr rm -rf "$dir"
+    chr git clone --depth 1 https://github.com/Aleph1-9012/Sidonia.git "$dir" \
+        || { warn "Could not download Sidonia."; return 1; }
+    info "Running Sidonia's install.sh: pick a theme and display profile."
+    chr bash -c "cd '$dir' && chmod +x install.sh && ./install.sh" || { warn "Sidonia's install.sh reported a problem."; rc=1; }
+    chr rm -rf "$dir"
+    chr grub-mkconfig -o /boot/grub/grub.cfg || rc=1
+    return $rc
+}
+
+# Caelestia is installed during the installation, as the desktop user (never as root).
+# If anything fails, setup_caelestia_firstlogin queues a retry for the first local login.
+CAELESTIA_SUDOERS=/etc/sudoers.d/99-hyperion-caelestia   # temporary, removed afterwards
+
+install_caelestia() {
+    local sf="$MNT$CAELESTIA_SUDOERS" rc=0
+    install_pkgs "Caelestia prerequisites" base-devel git curl fish dbus
+
+    # Temporary passwordless sudo so the long AUR builds do not stall on password prompts.
+    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$USERNAME" >"$sf" || return 1
+    chmod 440 "$sf"
+
+    cat >"$MNT/var/tmp/hyperion-caelestia.sh" <<'EOS'
+#!/usr/bin/env bash
+set -eo pipefail
+export XDG_RUNTIME_DIR=/tmp/runtime-$UID     # there is no login session inside the chroot
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+
+if ! command -v yay >/dev/null; then         # Chaotic-AUR failed: build yay from the AUR
+    build=$(mktemp -d /var/tmp/yay.XXXXXX)
+    git clone --depth 1 https://aur.archlinux.org/yay-bin.git "$build"
+    (cd "$build" && makepkg -si --noconfirm)
+    rm -rf "$build"
+fi
+
+yay -S --needed --noconfirm caelestia-cli
+dbus-run-session caelestia install
+pacman -Qq | grep -q '^caelestia-shell' || yay -S --needed --noconfirm caelestia-shell
+EOS
+    chmod 755 "$MNT/var/tmp/hyperion-caelestia.sh"
+
+    info "Installing Caelestia (CLI, dots, shell). Answer any questions it asks."
+    chr runuser -l "$USERNAME" -c /var/tmp/hyperion-caelestia.sh || rc=1
+
+    rm -f "$sf" "$MNT/var/tmp/hyperion-caelestia.sh"
+    return $rc
+}
+
+caelestia_installed() {
+    chr bash -c "command -v caelestia && pacman -Qq | grep -q '^caelestia-shell'" >/dev/null 2>&1 || return 1
+    [[ -e $MNT/home/$USERNAME/.config/hypr/hyprland.conf || -e $MNT/home/$USERNAME/.config/hypr/hyprland.lua ]]
+}
+
+# Fallback only: retry at the user's first interactive local terminal login.
+setup_caelestia_firstlogin() {
+    local dir="$MNT/usr/local/share/hyperion" prof="$MNT/home/$USERNAME/.bash_profile"
+    mkdir -p "$dir" || return 1
+    cat >"$dir/first-login.sh" <<'EOS'
+#!/usr/bin/env bash
+set -u
+
+# Run only in an interactive local login shell.
+[[ -t 0 ]] || exit 0
+[[ -z ${SSH_CONNECTION:-} ]] || exit 0
+
+printf '\n=== Hyperion: Caelestia first-login setup ===\n'
+printf 'This will install the stable caelestia-cli AUR package with yay, then run `caelestia install`.\n'
+printf 'The Caelestia installer is interactive and may install packages and configure desktop files.\n\n'
+
+if ! command -v yay >/dev/null 2>&1; then
+    echo "ERROR: yay is not installed. Install yay, then run this script again:"
+    echo "  yay -S --needed caelestia-cli && caelestia install"
+    exit 1
+fi
+
+until curl -fsSI --max-time 8 https://archlinux.org >/dev/null 2>&1; do
+    echo "No network. Connect with 'nmtui', then press Enter to retry (Ctrl+C to defer)."
+    read -r _ || exit 1
+done
+
+# Official stable AUR package; do not substitute caelestia-cli-git.
+if yay -S --needed caelestia-cli && command -v caelestia >/dev/null 2>&1 && caelestia install; then
+    sed -i '/# >>> hyperion-caelestia-first-login >>>/,/# <<< hyperion-caelestia-first-login <<</d' "$HOME/.bash_profile"
+    echo "Caelestia setup completed. Log out and back in to start the configured session."
+else
+    echo "Caelestia setup did not finish. It will retry at your next local terminal login."
+    echo "You can also run manually: yay -S --needed caelestia-cli && caelestia install"
+    exit 1
+fi
+EOS
+    chmod 755 "$dir/first-login.sh" || return 1
+    cat >>"$prof" <<'EOS'
+
+# >>> hyperion-caelestia-first-login >>>
+if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} && -x /usr/local/share/hyperion/first-login.sh ]]; then
+    /usr/local/share/hyperion/first-login.sh
+fi
+# <<< hyperion-caelestia-first-login <<<
+EOS
+    chr chown "$USERNAME:$USERNAME" "/home/$USERNAME/.bash_profile" || return 1
+}
+
+# ====================================================================
+#  GRUB
+# ====================================================================
+install_bootloader() {
+    info "Installing GRUB ($BOOT_MODE)..."
+    local grubdef="$MNT/etc/default/grub"
+    sed -i 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="Hyperion"/' "$grubdef"
+    if ((NVIDIA_PARAM)); then
+        sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 nvidia_drm.modeset=1"/' "$grubdef"
+    fi
+
+    if [[ $BOOT_MODE == uefi ]]; then
+        local ok_nvram=1 ok_removable=1
+        chr grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=Hyperion \
+            || { ok_nvram=0; warn "Could not register a firmware boot entry (common in VMs); trying the fallback path."; }
+        # Fallback path so firmware/VMs without saved boot entries still boot.
+        chr grub-install --target=x86_64-efi --efi-directory=/boot --removable \
+            || ok_removable=0
+        ((ok_nvram || ok_removable)) || die "grub-install (UEFI) failed"
+    else
+        chr grub-install --target=i386-pc "$DISK" || die "grub-install (BIOS) failed"
+    fi
+    chr grub-mkconfig -o /boot/grub/grub.cfg || die "grub-mkconfig failed"
+}
+
+final_checks() {
+    local fails=0
+    chk() {
+        local d=$1; shift
+        if "$@" >/dev/null 2>&1; then printf '  \033[1;32m[ OK ]\033[0m %s\n' "$d"
+        else printf '  \033[1;31m[FAIL]\033[0m %s\n' "$d"; ((fails++)); fi
+    }
+    echo; info "=== Installation checks ==="
+    chk "Kernel present in /boot"   test -f "$MNT/boot/vmlinuz-linux"
+    chk "initramfs present"         test -f "$MNT/boot/initramfs-linux.img"
+    chk "grub.cfg generated"        test -s "$MNT/boot/grub/grub.cfg"
+    chk "fstab has root entry"      awk '$1 !~ /^#/ && $2 == "/" {f=1} END {exit !f}' "$MNT/etc/fstab"
+    chk "user $USERNAME exists"     chr id "$USERNAME"
+    chk "NetworkManager enabled"    chr systemctl is-enabled NetworkManager
+    [[ $BOOT_MODE == uefi ]] && chk "EFI fallback loader present" test -f "$MNT/boot/EFI/BOOT/BOOTX64.EFI"
+    chk "Hyprland installed"            chr pacman -Q hyprland
+    chk "xdg-user-dirs installed"       chr pacman -Q xdg-user-dirs
+    chk "XDG user folders configured"   test -f "$MNT/home/$USERNAME/.config/user-dirs.dirs"
+    chk "fastfetch config in user's home" test -f "$MNT/home/$USERNAME/.config/fastfetch/config.jsonc"
+    chk "xdg-desktop-portal installed"  chr pacman -Q xdg-desktop-portal
+    chk "Hyprland portal backend (XDPH)" chr pacman -Q xdg-desktop-portal-hyprland
+    chk "PipeWire + WirePlumber installed" bash -c "arch-chroot '$MNT' pacman -Q pipewire wireplumber"
+    chk "XDG_RUNTIME_DIR provider (pam_systemd)" grep -rqs pam_systemd "$MNT/etc/pam.d"
+    chk "Hyprland session variables set" grep -q '^XDG_CURRENT_DESKTOP=Hyprland' "$MNT/etc/environment.d/50-hyperion-hyprland.conf"
+    if ((WANT_QYLOCK)); then
+        chk "SDDM enabled"              chr systemctl is-enabled sddm
+        chk "qylock theme selected"     test -s "$MNT/etc/sddm.conf.d/theme.conf"
+    fi
+    ((WANT_CAELESTIA)) && chk "Caelestia CLI, shell and dots installed" caelestia_installed
+    ((WANT_SIDONIA))   && chk "Sidonia theme configured in GRUB" grep -q '^GRUB_THEME=' "$MNT/etc/default/grub"
+    ((fails == 0))
+}
+
+# ====================================================================
+#  MAIN
+# ====================================================================
+main() {
+    echo "=== Hyperion HyprArch installer ==="
+    # Never leave the temporary AUR-build sudo rule behind, even if the installer aborts.
+    trap 'rm -f "$MNT/etc/sudoers.d/99-hyperion-build" "$MNT$CAELESTIA_SUDOERS" "$MNT/var/tmp/hyperion-caelestia.sh"' EXIT
+    preflight
+    ask_timezone            # 1. timezone (also sets the live clock and the mirror region)
+    setup_live_mirrors      # 2. custom mirrorlist
+    prepare_live_pacman     #    live keyring + clean pacman config
+    live_syu                # 3. pacman -Syu on the live system
+    detect_hardware         # 4. only now: the rest of the questions
+    choose_disk "${1:-}"
+    ask_settings
+    ask_extras
+
+    partition_disk
+    install_base
+
+    info "Setting up pacman repos, keyrings, Chaotic-AUR, yay and Zen Browser..."
+    if ! hyperion_configure_repos "$MNT"; then
+        warn "Repository setup reported failures (see the summary above)."
+        read -r -p "Continue installation anyway? [y/N]: " a
+        [[ $a =~ ^[Yy]$ ]] || die "Aborted. The target is still mounted at $MNT for inspection."
+    fi
+
+    install_drivers
+    configure_system
+
+    setup_xdg_dirs
+    install_hyprland_runtime
+    setup_session_env
+    if ((WANT_QYLOCK)); then
+        install_qylock || warn "qylock did not finish cleanly."
+    fi
+    install_bootloader
+    if ((WANT_SIDONIA)); then
+        install_sidonia || warn "Sidonia did not finish cleanly."
+    fi
+    # After the bootloader, so a Caelestia failure can never leave the system unbootable.
+    if ((WANT_CAELESTIA)); then
+        if ! install_caelestia || ! caelestia_installed; then
+            warn "Caelestia did not finish; it will retry at your first local login."
+            setup_caelestia_firstlogin || warn "Could not queue the Caelestia retry."
+        fi
+    fi
+
+    local result=0
+    final_checks || result=1
+
+    # gpg daemons started by pacman-key would keep the target busy.
+    chr gpgconf --homedir /etc/pacman.d/gnupg --kill all 2>/dev/null || true
+    sync
+    umount -R "$MNT" 2>/dev/null || warn "Could not unmount $MNT cleanly."
+
+    echo
+    if ((result == 0)); then
+        info "Installation complete. Remove the install media and reboot."
+    else
+        warn "Installation finished with failed checks. Review them before rebooting."
+    fi
+    read -r -p "Reboot now? [y/N]: " a
+    [[ $a =~ ^[Yy]$ ]] && reboot
+}
+
+main "$@"
